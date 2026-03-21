@@ -1,0 +1,18 @@
+{
+  "name": "@kumbaya/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "electron .",
+    "build": "tsc -b",
+    "type-check": "tsc --noEmit",
+    "clean": "rm -rf dist *.tsbuildinfo"
+  },
+  "dependencies": {
+    "electron": "^40.6.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}
