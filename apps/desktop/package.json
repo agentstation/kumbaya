@@ -2,10 +2,14 @@
   "name": "@kumbaya/desktop",
   "version": "0.1.0",
   "private": true,
+  "description": "Kumbaya desktop app — multi-agent orchestration",
+  "author": "agentstation",
   "main": "dist/main.js",
   "scripts": {
-    "dev": "electron .",
+    "dev": "tsc -b && electron .",
     "build": "tsc -b",
+    "start": "electron .",
+    "test": "vitest run",
     "type-check": "tsc --noEmit",
     "clean": "rm -rf dist *.tsbuildinfo"
   },
@@ -13,6 +17,7 @@
     "electron": "^40.6.0"
   },
   "devDependencies": {
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^4.1.0"
   }
 }

@@ -3,8 +3,13 @@
  *
  * Starts a WebSocket server that the desktop/web client connects to.
  * Manages harness adapters, the router, and the team orchestrator.
+ * Detects installed harnesses and provides install/update management.
  */
 
+import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { HarnessAdapter, HarnessKind } from "@kumbaya/contracts";
 import {
@@ -16,13 +21,59 @@ import {
 
 import { ClaudeCodeAdapter } from "./providers/claude-code.js";
 import { CodexAdapter } from "./providers/codex.js";
+import { checkForUpdate, detectAllHarnesses, getCurrentPlatform, type HarnessStatus } from "./harness-registry.js";
 
 const PORT = parseInt(process.env["KUMBAYA_PORT"] ?? "4200", 10);
 
-// --- Initialize harness adapters ---
+const HARNESS_MODELS: Record<string, string[]> = {
+  "claude-code": [
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-opus-4-5-20251101",
+    "claude-haiku-4-5-20251001",
+    "sonnet",     // alias → latest sonnet
+    "opus",       // alias → latest opus
+    "haiku",      // alias → latest haiku
+  ],
+  "codex": [
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.3-codex",
+    "gpt-5.3-codex-spark",
+    "gpt-5.2-codex",
+    "gpt-5.2",
+  ],
+};
+
+// --- Detect harnesses and register available ones ---
+let harnessStatuses = detectAllHarnesses();
+
 const harnesses = new Map<HarnessKind, HarnessAdapter>();
-harnesses.set("claude-code", new ClaudeCodeAdapter());
-harnesses.set("codex", new CodexAdapter());
+
+function registerAvailableHarnesses() {
+  harnesses.clear();
+  for (const h of harnessStatuses) {
+    if (h.available) {
+      switch (h.kind) {
+        case "claude-code":
+          harnesses.set("claude-code", new ClaudeCodeAdapter());
+          break;
+        case "codex":
+          harnesses.set("codex", new CodexAdapter());
+          break;
+      }
+      console.log(`  ✓ ${h.kind} v${h.version} — available`);
+    } else {
+      console.log(`  ✗ ${h.kind} — not installed`);
+    }
+  }
+}
+
+registerAvailableHarnesses();
+
+if (harnesses.size === 0) {
+  console.warn("\nNo harness CLIs found. You can install them from the UI.\n");
+}
 
 // --- Initialize orchestration components ---
 const router = new StaticRouter();
@@ -35,10 +86,69 @@ const orchestrators = new Map<string, TeamOrchestrator>();
 // --- WebSocket server ---
 const wss = new WebSocketServer({ port: PORT });
 
-console.log(`kumbaya server listening on ws://localhost:${PORT}`);
+console.log(`\nkumbaya server listening on ws://localhost:${PORT}`);
+console.log(`platform: ${getCurrentPlatform()}`);
+console.log(`available harnesses: ${[...harnesses.keys()].join(", ") || "none"}\n`);
+
+/** Run a shell command and stream output back over WebSocket */
+function runCommandWithOutput(
+  ws: WebSocket,
+  cmd: string,
+  args: string[],
+  requestId: string,
+): Promise<{ exitCode: number; output: string }> {
+  return new Promise((resolve) => {
+    const proc = spawn(cmd, args, {
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, FORCE_COLOR: "0" },
+    });
+
+    let output = "";
+
+    proc.stdout?.on("data", (data: Buffer) => {
+      const text = data.toString();
+      output += text;
+      ws.send(JSON.stringify({
+        type: "command_output",
+        payload: { requestId, stream: "stdout", text },
+      }));
+    });
+
+    proc.stderr?.on("data", (data: Buffer) => {
+      const text = data.toString();
+      output += text;
+      ws.send(JSON.stringify({
+        type: "command_output",
+        payload: { requestId, stream: "stderr", text },
+      }));
+    });
+
+    proc.on("close", (code) => {
+      resolve({ exitCode: code ?? 1, output });
+    });
+
+    proc.on("error", (err) => {
+      resolve({ exitCode: 1, output: err.message });
+    });
+  });
+}
 
 wss.on("connection", (ws: WebSocket) => {
   console.log("client connected");
+
+  // Send welcome with harness status and platform info
+  ws.send(
+    JSON.stringify({
+      type: "welcome",
+      payload: {
+        platform: getCurrentPlatform(),
+        harnesses: harnessStatuses,
+        cwd: process.cwd(),
+        models: HARNESS_MODELS,
+      },
+    }),
+  );
 
   ws.on("message", async (data: Buffer) => {
     try {
@@ -48,6 +158,125 @@ wss.on("connection", (ws: WebSocket) => {
       };
 
       switch (msg.type) {
+        case "refresh_harnesses": {
+          harnessStatuses = detectAllHarnesses();
+          registerAvailableHarnesses();
+          ws.send(
+            JSON.stringify({
+              type: "harnesses_updated",
+              payload: { harnesses: harnessStatuses },
+            }),
+          );
+          break;
+        }
+
+        case "validate_path": {
+          const { path: rawPath } = msg.payload as { path: string };
+          // Expand ~ and resolve
+          const expanded = rawPath.startsWith("~")
+            ? resolve(homedir(), rawPath.slice(rawPath.startsWith("~/") ? 2 : 1))
+            : resolve(rawPath);
+          let valid = false;
+          let error: string | null = null;
+          try {
+            if (!existsSync(expanded)) {
+              error = "Path does not exist";
+            } else if (!statSync(expanded).isDirectory()) {
+              error = "Path is not a directory";
+            } else {
+              valid = true;
+            }
+          } catch {
+            error = "Cannot access path";
+          }
+          ws.send(JSON.stringify({
+            type: "path_validated",
+            payload: { path: rawPath, resolved: expanded, valid, error },
+          }));
+          break;
+        }
+
+        case "check_updates": {
+          const { kind } = msg.payload as { kind: string };
+          const harness = harnessStatuses.find((h) => h.kind === kind);
+
+          if (!harness || !harness.available || !harness.version) {
+            ws.send(JSON.stringify({
+              type: "error",
+              payload: { message: `Cannot check updates for ${kind}: not installed` },
+            }));
+            break;
+          }
+
+          const updateInfo = await checkForUpdate(kind, harness.version);
+          harness.latestVersion = updateInfo.latestVersion;
+          harness.updateAvailable = updateInfo.updateAvailable;
+          harness.lastChecked = Date.now();
+
+          ws.send(JSON.stringify({
+            type: "harnesses_updated",
+            payload: { harnesses: harnessStatuses },
+          }));
+          break;
+        }
+
+        case "install_harness": {
+          const { kind, cmd } = msg.payload as { kind: string; cmd: string };
+          const requestId = `install-${kind}-${Date.now()}`;
+
+          ws.send(JSON.stringify({
+            type: "command_start",
+            payload: { requestId, kind, cmd },
+          }));
+
+          // Split cmd for shell execution
+          const result = await runCommandWithOutput(ws, cmd, [], requestId);
+
+          // Re-detect harnesses after install
+          harnessStatuses = detectAllHarnesses();
+          registerAvailableHarnesses();
+
+          ws.send(JSON.stringify({
+            type: "command_complete",
+            payload: {
+              requestId,
+              kind,
+              exitCode: result.exitCode,
+              success: result.exitCode === 0,
+              harnesses: harnessStatuses,
+            },
+          }));
+          break;
+        }
+
+        case "update_harness": {
+          const { kind, cmd } = msg.payload as { kind: string; cmd: string };
+          const requestId = `update-${kind}-${Date.now()}`;
+
+          ws.send(JSON.stringify({
+            type: "command_start",
+            payload: { requestId, kind, cmd },
+          }));
+
+          const result = await runCommandWithOutput(ws, cmd, [], requestId);
+
+          // Re-detect after update
+          harnessStatuses = detectAllHarnesses();
+          registerAvailableHarnesses();
+
+          ws.send(JSON.stringify({
+            type: "command_complete",
+            payload: {
+              requestId,
+              kind,
+              exitCode: result.exitCode,
+              success: result.exitCode === 0,
+              harnesses: harnessStatuses,
+            },
+          }));
+          break;
+        }
+
         case "create_team": {
           const { name, cwd, lead, agents } = msg.payload as {
             name: string;
@@ -60,6 +289,18 @@ wss.on("connection", (ws: WebSocket) => {
             }[];
           };
 
+          if (!harnesses.has(lead.harness)) {
+            ws.send(
+              JSON.stringify({
+                type: "error",
+                payload: {
+                  message: `Harness "${lead.harness}" is not available. Installed: ${[...harnesses.keys()].join(", ") || "none"}`,
+                },
+              }),
+            );
+            break;
+          }
+
           const teamId = `team-${Date.now()}`;
           const leadAgent = {
             id: `${teamId}-lead`,
@@ -69,13 +310,19 @@ wss.on("connection", (ws: WebSocket) => {
             model: lead.model,
           };
 
-          const subAgents = (agents ?? []).map((a, i) => ({
-            id: `${teamId}-agent-${i}`,
-            name: a.role,
-            role: a.role,
-            harness: a.harness ?? lead.harness,
-            model: a.model ?? lead.model,
-          }));
+          const defaultHarness = lead.harness;
+          const subAgents = (agents ?? []).map((a, i) => {
+            const agentHarness = a.harness && harnesses.has(a.harness)
+              ? a.harness
+              : defaultHarness;
+            return {
+              id: `${teamId}-agent-${i}`,
+              name: a.role,
+              role: a.role,
+              harness: agentHarness,
+              model: a.model ?? lead.model,
+            };
+          });
 
           const orchestrator = new TeamOrchestrator(
             {
@@ -116,7 +363,6 @@ wss.on("connection", (ws: WebSocket) => {
             break;
           }
 
-          // Subscribe to channel messages for real-time updates
           const unsub = channelBus.subscribe("*", (channelMsg) => {
             ws.send(
               JSON.stringify({
@@ -192,7 +438,7 @@ wss.on("connection", (ws: WebSocket) => {
 
 // Graceful shutdown
 process.on("SIGINT", async () => {
-  console.log("shutting down...");
+  console.log("\nshutting down...");
   for (const orchestrator of orchestrators.values()) {
     await orchestrator.shutdown();
   }

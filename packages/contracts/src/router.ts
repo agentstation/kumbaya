@@ -74,7 +74,7 @@ export const DEFAULT_CAPABILITY_PROFILES: readonly HarnessCapabilityProfile[] = 
   },
   {
     harness: "codex",
-    model: "o3",
+    model: "gpt-5.4",
     strengths: {
       review: 0.95,
       architecture: 0.9,
