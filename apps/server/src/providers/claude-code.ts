@@ -60,21 +60,30 @@ class ClaudeCodeSession implements HarnessSession {
     });
     this.process = proc;
 
-    let buffer = "";
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout?.on("data", (data: Buffer) => { stdout += data.toString(); });
+    proc.stderr?.on("data", (data: Buffer) => { stderr += data.toString(); });
+
+    const exitCode = await new Promise<number>((resolve) => {
+      proc.on("close", (code) => resolve(code ?? 1));
+      proc.on("error", () => resolve(1));
+    });
 
     try {
-      for await (const chunk of proc.stdout!) {
-        buffer += chunk.toString();
+      if (exitCode !== 0) {
+        throw new Error(`claude-code exited with code ${exitCode}: ${stderr || stdout}`);
       }
 
       // Parse the JSON output
-      if (buffer.trim()) {
+      if (stdout.trim()) {
         try {
-          const parsed = JSON.parse(buffer) as Record<string, unknown>;
+          const parsed = JSON.parse(stdout) as Record<string, unknown>;
           const content =
             typeof parsed["result"] === "string"
               ? parsed["result"]
-              : buffer;
+              : stdout;
 
           yield {
             id: `${this.id}-msg-${Date.now()}`,
@@ -87,12 +96,15 @@ class ClaudeCodeSession implements HarnessSession {
           yield {
             id: `${this.id}-msg-${Date.now()}`,
             role: "assistant",
-            content: buffer,
+            content: stdout,
             timestamp: Date.now(),
           };
         }
       }
     } finally {
+      if (this.process && !this.process.killed) {
+        this.process.kill("SIGTERM");
+      }
       this.status = "ready";
       this.process = null;
     }

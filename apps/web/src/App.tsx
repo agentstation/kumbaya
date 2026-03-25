@@ -170,6 +170,7 @@ export function App() {
 
   // Executing session tracking
   const [executingSessionId, setExecutingSessionId] = useState<string | null>(null);
+  const pendingExecuteRef = useRef<{ sessionId: string; request: string } | null>(null);
 
   // Context menu state
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; type: "project" | "session"; id: string; projectId: string } | null>(null);
@@ -177,19 +178,6 @@ export function App() {
   // Inline rename state
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
-
-  const addLogToSession = useCallback((sessionId: string, msg: string) => {
-    setProjects((prev) =>
-      prev.map((p) => ({
-        ...p,
-        sessions: p.sessions.map((s) =>
-          s.id === sessionId
-            ? { ...s, log: [...s.log, `[${new Date().toLocaleTimeString()}] ${msg}`] }
-            : s,
-        ),
-      })),
-    );
-  }, []);
 
   const updateSession = useCallback((sessionId: string, updater: (s: Session) => Session) => {
     setProjects((prev) =>
@@ -366,6 +354,13 @@ export function App() {
             }
             return currentExecId;
           });
+
+          // Dispatch pending execute
+          const pending = pendingExecuteRef.current;
+          if (pending) {
+            pendingExecuteRef.current = null;
+            send("execute", { teamId: id, request: pending.request });
+          }
           break;
         }
         case "channel_message": {
@@ -550,6 +545,9 @@ export function App() {
     updateSession(session.id, (s) => ({ ...s, name: sessionName, status: "planning" }));
     setExecutingSessionId(session.id);
 
+    // Store pending execute so team_created handler can dispatch it
+    pendingExecuteRef.current = { sessionId: session.id, request: session.request };
+
     send("create_team", {
       name: `team-${session.id}`,
       cwd: project.path || "/tmp",
@@ -559,23 +557,6 @@ export function App() {
         { role: "backend", harness: session.leadHarness, model: session.leadModel },
       ],
     });
-
-    // Wait for team_created, then execute
-    const checkTeam = setInterval(() => {
-      setProjects((prev) => {
-        for (const p of prev) {
-          const s = p.sessions.find((s) => s.id === session.id);
-          if (s?.teamId) {
-            clearInterval(checkTeam);
-            send("execute", { teamId: s.teamId, request: session.request });
-          }
-        }
-        return prev;
-      });
-    }, 200);
-
-    // Timeout after 30s
-    setTimeout(() => clearInterval(checkTeam), 30000);
   };
 
   const executeSession = (session: Session) => {
@@ -592,9 +573,6 @@ export function App() {
     mainView.kind === "session" ? projects.find((p) => p.id === mainView.projectId) : undefined;
   const isExecuting = currentSession ? executingSessionId === currentSession.id : false;
   const anyAvailable = harnessStatuses.some((h) => h.available);
-
-  // suppress unused warning
-  void addLogToSession;
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -923,8 +901,8 @@ export function App() {
               platform={serverPlatform}
               cmdOutput={cmdOutput}
               cmdRunning={cmdRunning}
-              onInstall={(kind, cmd) => send("install_harness", { kind, cmd })}
-              onUpdate={(kind, cmd) => send("update_harness", { kind, cmd })}
+              onInstall={(kind, method) => send("install_harness", { kind, method })}
+              onUpdate={(kind) => send("update_harness", { kind })}
               onCheckUpdate={(kind) => send("check_updates", { kind })}
               onRefresh={() => send("refresh_harnesses", {})}
             />
@@ -1239,8 +1217,8 @@ function HarnessesPanel({
   platform: string;
   cmdOutput: Record<string, string>;
   cmdRunning: Record<string, boolean>;
-  onInstall: (kind: string, cmd: string) => void;
-  onUpdate: (kind: string, cmd: string) => void;
+  onInstall: (kind: string, method?: string) => void;
+  onUpdate: (kind: string) => void;
   onCheckUpdate: (kind: string) => void;
   onRefresh: () => void;
 }) {
@@ -1285,8 +1263,8 @@ function HarnessCard({
   platform: string;
   cmdOutput: Record<string, string>;
   cmdRunning: Record<string, boolean>;
-  onInstall: (kind: string, cmd: string) => void;
-  onUpdate: (kind: string, cmd: string) => void;
+  onInstall: (kind: string, method?: string) => void;
+  onUpdate: (kind: string) => void;
   onCheckUpdate: (kind: string) => void;
 }) {
   const [showAlts, setShowAlts] = useState(false);
@@ -1390,7 +1368,7 @@ function HarnessCard({
                   {h.updateCmd && (
                     <MenuBtn
                       onClick={() => {
-                        onUpdate(h.kind, h.updateCmd!);
+                        onUpdate(h.kind);
                         setMenuOpen(false);
                       }}
                       label="Force update"
@@ -1434,7 +1412,7 @@ function HarnessCard({
             Update available: <strong>v{h.latestVersion}</strong>
           </span>
           <button
-            onClick={() => onUpdate(h.kind, h.updateCmd!)}
+            onClick={() => onUpdate(h.kind)}
             disabled={isRunning}
             style={{ ...smallBtnStyle, background: "#b45309", color: "#fff" }}
           >
@@ -1472,7 +1450,7 @@ function HarnessCard({
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
               <code style={codeStyle}>{info.installCmd}</code>
               <button
-                onClick={() => onInstall(h.kind, info.installCmd)}
+                onClick={() => onInstall(h.kind, "default")}
                 disabled={isRunning}
                 style={{ ...smallBtnStyle, background: "#2563eb" }}
               >
@@ -1496,7 +1474,7 @@ function HarnessCard({
                       <span style={{ fontSize: "0.7rem", color: "#888", minWidth: 60 }}>{alt.label}:</span>
                       <code style={codeStyle}>{alt.cmd}</code>
                       <button
-                        onClick={() => onInstall(h.kind, alt.cmd)}
+                        onClick={() => onInstall(h.kind, alt.label)}
                         disabled={isRunning}
                         style={smallBtnStyle}
                       >
@@ -1513,7 +1491,7 @@ function HarnessCard({
           <a
             href={info.docsUrl}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             style={{ fontSize: "0.7rem", color: "#3b82f6" }}
           >
             Documentation &rarr;
@@ -1634,58 +1612,6 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
     <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
       {children}
     </div>
-  );
-}
-
-function Label({ text, children }: { text: string; children: React.ReactNode }) {
-  return (
-    <label className="flex flex-col gap-0.5">
-      <span className="text-xs text-muted-foreground">{text}</span>
-      {children}
-    </label>
-  );
-}
-
-function Input({
-  value,
-  onChange,
-  placeholder,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder?: string;
-}) {
-  return (
-    <input
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      placeholder={placeholder}
-      className="bg-background border border-border rounded-lg px-2 py-[7px] text-foreground text-sm font-sans outline-none"
-    />
-  );
-}
-
-function Select({
-  value,
-  onChange,
-  options,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  options: string[];
-}) {
-  return (
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="bg-background border border-border rounded-lg px-2 py-[7px] text-foreground text-sm font-sans outline-none"
-    >
-      {options.map((o) => (
-        <option key={o} value={o}>
-          {o}
-        </option>
-      ))}
-    </select>
   );
 }
 

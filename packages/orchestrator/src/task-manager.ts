@@ -114,6 +114,23 @@ export class TaskManager {
     });
   }
 
+  /** Add a dependency between two tasks */
+  addDependency(taskId: string, blockerTaskId: string): void {
+    const task = this.tasks.get(taskId);
+    const blocker = this.tasks.get(blockerTaskId);
+    if (!task || !blocker) return;
+    this.tasks.set(taskId, {
+      ...task,
+      blockedBy: [...task.blockedBy, blockerTaskId],
+      updatedAt: Date.now(),
+    });
+    this.tasks.set(blockerTaskId, {
+      ...blocker,
+      blocks: [...blocker.blocks, taskId],
+      updatedAt: Date.now(),
+    });
+  }
+
   /** Cancel a task */
   cancel(taskId: string): Task {
     return this.updateTask(taskId, { status: "cancelled" });

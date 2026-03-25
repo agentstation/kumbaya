@@ -112,9 +112,17 @@ ipcMain.handle("show-confirm", async (_event, message: string) => {
   return result.response === 1;
 });
 
-// Open external URL
+// Open external URL (validate scheme to prevent arbitrary protocol handlers)
 ipcMain.handle("open-external", async (_event, url: string) => {
-  await shell.openExternal(url);
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return;
+    }
+    await shell.openExternal(url);
+  } catch {
+    // Invalid URL, ignore
+  }
 });
 
 // --- App Lifecycle ---

@@ -108,12 +108,21 @@ export class TeamOrchestrator {
     }
 
     // Step 2: Parse tasks from lead's response
-    const taskRequests = parseTasksFromResponse(planResponse);
+    const parsedTasks = parseTasksFromResponse(planResponse);
     const tasks: Task[] = [];
 
-    for (const req of taskRequests) {
-      const task = this.deps.taskManager.create(req);
+    for (const parsed of parsedTasks) {
+      const task = this.deps.taskManager.create(parsed.req);
       tasks.push(task);
+    }
+
+    // Wire up dependencies by index (task numbers are 1-based in the response)
+    for (let i = 0; i < parsedTasks.length; i++) {
+      for (const depIdx of parsedTasks[i]!.dependsOnIndices) {
+        if (depIdx >= 0 && depIdx < tasks.length) {
+          this.deps.taskManager.addDependency(tasks[i]!.id, tasks[depIdx]!.id);
+        }
+      }
     }
 
     // Step 3: Execute tasks (respecting dependencies)
@@ -157,6 +166,11 @@ export class TeamOrchestrator {
         // Some tasks still pending but blocked — wait briefly
         await new Promise((r) => setTimeout(r, 100));
         continue;
+      }
+
+      // Mark all ready tasks as assigned BEFORE dispatching to prevent double-execution
+      for (const task of ready) {
+        this.deps.taskManager.assign(task.id, "pending-assignment");
       }
 
       // Execute all ready tasks in parallel
@@ -238,7 +252,7 @@ export class TeamOrchestrator {
   private findAgentForTask(
     task: Task,
     harness: HarnessKind,
-    model: string,
+    _model: string,
   ): AgentConfig | undefined {
     // Prefer an agent with exact role + harness match
     const exact = this.config.agents.find(
@@ -250,16 +264,11 @@ export class TeamOrchestrator {
     if (exact) return exact;
 
     // Fall back to any idle agent with the right role
-    const roleMatch = this.config.agents.find(
+    // Do NOT fall back to any random agent — that would misassign work
+    return this.config.agents.find(
       (a) =>
         a.role === task.targetRole &&
         this.agentStates.get(a.id)?.status === "idle",
-    );
-    if (roleMatch) return roleMatch;
-
-    // Fall back to any idle agent
-    return this.config.agents.find(
-      (a) => this.agentStates.get(a.id)?.status === "idle",
     );
   }
 
@@ -398,33 +407,53 @@ ${taskSummaries}
 Provide a concise summary of what was accomplished.`;
 }
 
+interface ParsedTask {
+  req: CreateTaskRequest;
+  dependsOnIndices: number[]; // 0-based indices
+}
+
 /**
  * Parse task definitions from the lead agent's decomposition response.
  * Expects the format produced by buildDecompositionPrompt.
  */
 function parseTasksFromResponse(
   response: string,
-): CreateTaskRequest[] {
+): ParsedTask[] {
   const blocks = response.split("---").filter((b) => b.trim());
-  const tasks: CreateTaskRequest[] = [];
+  const parsed: ParsedTask[] = [];
 
   for (const block of blocks) {
     const titleMatch = block.match(/TASK:\s*(.+)/);
     const roleMatch = block.match(/ROLE:\s*(.+)/);
     const categoriesMatch = block.match(/CATEGORIES:\s*(.+)/);
+    const dependsMatch = block.match(/DEPENDS:\s*(.+)/);
     const descMatch = block.match(/DESCRIPTION:\s*([\s\S]+?)$/);
 
     if (titleMatch && roleMatch && descMatch) {
-      tasks.push({
-        title: titleMatch[1]!.trim(),
-        targetRole: roleMatch[1]!.trim(),
-        categories: categoriesMatch
-          ? categoriesMatch[1]!.split(",").map((c) => c.trim())
-          : [],
-        description: descMatch[1]!.trim(),
+      const dependsRaw = dependsMatch ? dependsMatch[1]!.trim().toLowerCase() : "none";
+      const dependsOnIndices: number[] = [];
+      if (dependsRaw !== "none") {
+        for (const s of dependsRaw.split(",")) {
+          const n = parseInt(s.trim(), 10);
+          if (!isNaN(n) && n > 0) {
+            dependsOnIndices.push(n - 1); // Convert 1-based to 0-based
+          }
+        }
+      }
+
+      parsed.push({
+        req: {
+          title: titleMatch[1]!.trim(),
+          targetRole: roleMatch[1]!.trim(),
+          categories: categoriesMatch
+            ? categoriesMatch[1]!.split(",").map((c) => c.trim())
+            : [],
+          description: descMatch[1]!.trim(),
+        },
+        dependsOnIndices,
       });
     }
   }
 
-  return tasks;
+  return parsed;
 }

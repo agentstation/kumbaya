@@ -77,11 +77,9 @@ if (harnesses.size === 0) {
 
 // --- Initialize orchestration components ---
 const router = new StaticRouter();
-const taskManager = new TaskManager();
-const channelBus = new InMemoryChannelBus();
 
 // --- Track active orchestrators ---
-const orchestrators = new Map<string, TeamOrchestrator>();
+const orchestrators = new Map<string, { orchestrator: TeamOrchestrator; channelBus: InMemoryChannelBus }>();
 
 // --- WebSocket server ---
 const wss = new WebSocketServer({ port: PORT });
@@ -221,15 +219,48 @@ wss.on("connection", (ws: WebSocket) => {
         }
 
         case "install_harness": {
-          const { kind, cmd } = msg.payload as { kind: string; cmd: string };
+          const { kind, method } = msg.payload as { kind: string; method?: string };
           const requestId = `install-${kind}-${Date.now()}`;
+
+          const status = harnessStatuses.find((h) => h.kind === kind);
+          if (!status) {
+            ws.send(JSON.stringify({
+              type: "error",
+              payload: { message: `Unknown harness kind: ${kind}` },
+            }));
+            break;
+          }
+
+          const installPlatform = getCurrentPlatform();
+          const info = status.install[installPlatform];
+          if (!info) {
+            ws.send(JSON.stringify({
+              type: "error",
+              payload: { message: `No install info for platform: ${installPlatform}` },
+            }));
+            break;
+          }
+
+          let cmd: string;
+          if (method && method !== "default") {
+            const alt = info.alternatives.find((a) => a.label.toLowerCase() === method.toLowerCase());
+            if (!alt) {
+              ws.send(JSON.stringify({
+                type: "error",
+                payload: { message: `Unknown install method: ${method}` },
+              }));
+              break;
+            }
+            cmd = alt.cmd;
+          } else {
+            cmd = info.installCmd;
+          }
 
           ws.send(JSON.stringify({
             type: "command_start",
             payload: { requestId, kind, cmd },
           }));
 
-          // Split cmd for shell execution
           const result = await runCommandWithOutput(ws, cmd, [], requestId);
 
           // Re-detect harnesses after install
@@ -250,8 +281,18 @@ wss.on("connection", (ws: WebSocket) => {
         }
 
         case "update_harness": {
-          const { kind, cmd } = msg.payload as { kind: string; cmd: string };
+          const { kind } = msg.payload as { kind: string };
           const requestId = `update-${kind}-${Date.now()}`;
+
+          const updateStatus = harnessStatuses.find((h) => h.kind === kind);
+          if (!updateStatus?.updateCmd) {
+            ws.send(JSON.stringify({
+              type: "error",
+              payload: { message: `No update command available for ${kind}` },
+            }));
+            break;
+          }
+          const cmd = updateStatus.updateCmd;
 
           ws.send(JSON.stringify({
             type: "command_start",
@@ -324,6 +365,8 @@ wss.on("connection", (ws: WebSocket) => {
             };
           });
 
+          const teamTaskManager = new TaskManager();
+          const teamChannelBus = new InMemoryChannelBus();
           const orchestrator = new TeamOrchestrator(
             {
               id: teamId,
@@ -332,10 +375,10 @@ wss.on("connection", (ws: WebSocket) => {
               leadAgentId: leadAgent.id,
               agents: [leadAgent, ...subAgents],
             },
-            { harnesses, router, taskManager, channelBus },
+            { harnesses, router, taskManager: teamTaskManager, channelBus: teamChannelBus },
           );
 
-          orchestrators.set(teamId, orchestrator);
+          orchestrators.set(teamId, { orchestrator, channelBus: teamChannelBus });
 
           ws.send(
             JSON.stringify({
@@ -343,6 +386,7 @@ wss.on("connection", (ws: WebSocket) => {
               payload: { teamId, state: orchestrator.state },
             }),
           );
+
           break;
         }
 
@@ -352,8 +396,8 @@ wss.on("connection", (ws: WebSocket) => {
             request: string;
           };
 
-          const orchestrator = orchestrators.get(teamId);
-          if (!orchestrator) {
+          const teamEntry = orchestrators.get(teamId);
+          if (!teamEntry) {
             ws.send(
               JSON.stringify({
                 type: "error",
@@ -363,7 +407,7 @@ wss.on("connection", (ws: WebSocket) => {
             break;
           }
 
-          const unsub = channelBus.subscribe("*", (channelMsg) => {
+          const unsub = teamEntry.channelBus.subscribe("*", (channelMsg) => {
             ws.send(
               JSON.stringify({
                 type: "channel_message",
@@ -373,7 +417,7 @@ wss.on("connection", (ws: WebSocket) => {
           });
 
           try {
-            const result = await orchestrator.execute(request);
+            const result = await teamEntry.orchestrator.execute(request);
             ws.send(
               JSON.stringify({
                 type: "execution_complete",
@@ -400,11 +444,11 @@ wss.on("connection", (ws: WebSocket) => {
 
         case "get_state": {
           const { teamId } = msg.payload as { teamId: string };
-          const orchestrator = orchestrators.get(teamId);
+          const stateEntry = orchestrators.get(teamId);
           ws.send(
             JSON.stringify({
               type: "team_state",
-              payload: orchestrator?.state ?? null,
+              payload: stateEntry?.orchestrator.state ?? null,
             }),
           );
           break;
@@ -439,8 +483,8 @@ wss.on("connection", (ws: WebSocket) => {
 // Graceful shutdown
 process.on("SIGINT", async () => {
   console.log("\nshutting down...");
-  for (const orchestrator of orchestrators.values()) {
-    await orchestrator.shutdown();
+  for (const entry of orchestrators.values()) {
+    await entry.orchestrator.shutdown();
   }
   wss.close();
   process.exit(0);

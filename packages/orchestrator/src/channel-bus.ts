@@ -14,8 +14,11 @@ import type {
   ChannelMessageType,
 } from "@kumbaya/contracts";
 
+/** Internal channel type with mutable messages array */
+type MutableChannel = Omit<Channel, "messages"> & { messages: ChannelMessage[] };
+
 export class InMemoryChannelBus implements ChannelBus {
-  private channels = new Map<string, Channel>();
+  private channels = new Map<string, MutableChannel>();
   private subscribers = new Map<string, Set<(msg: ChannelMessage) => void>>();
   private nextId = 1;
 
@@ -34,7 +37,7 @@ export class InMemoryChannelBus implements ChannelBus {
       msg.fromAgent,
       msg.toAgent,
     );
-    (channel.messages as ChannelMessage[]).push(full);
+    channel.messages.push(full);
 
     // Notify subscribers
     this.notifySubscribers(msg.toAgent, full);
@@ -62,7 +65,7 @@ export class InMemoryChannelBus implements ChannelBus {
     };
 
     const channel = this.getOrCreateChannel(channelId, fromAgent);
-    (channel.messages as ChannelMessage[]).push(full);
+    channel.messages.push(full);
 
     // Notify all subscribers
     for (const [, handlers] of this.subscribers) {
@@ -101,7 +104,7 @@ export class InMemoryChannelBus implements ChannelBus {
   private getOrCreateChannel(
     channelId: string,
     ...participants: string[]
-  ): Channel {
+  ): MutableChannel {
     let channel = this.channels.get(channelId);
     if (!channel) {
       channel = {
@@ -122,10 +125,20 @@ export class InMemoryChannelBus implements ChannelBus {
     agentId: string,
     msg: ChannelMessage,
   ): void {
+    // Notify specific agent subscribers
     const handlers = this.subscribers.get(agentId);
     if (handlers) {
       for (const handler of handlers) {
         handler(msg);
+      }
+    }
+    // Notify wildcard subscribers
+    if (agentId !== "*") {
+      const wildcardHandlers = this.subscribers.get("*");
+      if (wildcardHandlers) {
+        for (const handler of wildcardHandlers) {
+          handler(msg);
+        }
       }
     }
   }
